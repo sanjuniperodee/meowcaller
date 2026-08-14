@@ -8,6 +8,17 @@ All notable changes to meowcaller, tracked per module. Format loosely follows
 ## [Unreleased]
 
 ### engine/ack — `implemented`
+### media/video-send — `implemented`
+
+- `SetVideoOrientation` now also stamps the CVO rotation into the low two
+  bits of the outbound video RTP extension's MediaFrameInfo (TS 26.114
+  clockwise quarter turns). Receivers render by these in-band bits, not the
+  stanza-level orientation, so a sender that left them zero showed its video
+  rotated on any peer whose frames need rotation. Live-validated: relayed
+  portrait video renders upright on the peer.
+
+
+### engine/video-state — `implemented`
 
 - A server error ack ends a 1:1 call only when it acks our `<offer>` (or has
   no `type`). An error ack on an `<accept>` or any other call stanza is logged
