@@ -16,6 +16,7 @@ import (
 
 	"github.com/purpshell/meowcaller/internal/e2ehook"
 	"github.com/purpshell/meowcaller/signaling"
+	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -100,6 +101,11 @@ func (e *engine) takeStaleOffer(callID string) bool {
 // which can arrive separately), the media goroutine cancel handle, and the
 // initial mute_v2 bookkeeping.
 type engineCall struct {
+	// The relay this call's media runs on and the 1:1 relay election is steered to (see
+	// onRelayLatency). Inbound: the offer's is_fna relay, else our offered relay the
+	// caller measured as closest. Outbound: the relay we allocated on at media start.
+	electedRelay string
+
 	call    *Call
 	callKey []byte
 	relay   *relayData
@@ -213,6 +219,7 @@ func (e *engine) install() {
 		e.c.log.Error().Err(err).Msg("raw call adapter is unavailable")
 	}
 	e.c.wa.AddEventHandler(func(evt any) {
+		e.logCallStanza(evt)
 		switch ev := evt.(type) {
 		case *events.CallOffer:
 			e.onOffer(ev)
@@ -897,6 +904,42 @@ func (e *engine) markMediaFlowing(callID string, call *Call) {
 	e.announceInitialMuteState(callID, call)
 }
 
+// logCallStanza dumps call signaling at debug level (diagnosing relay election and
+// media setup). Stanzas carry relay tokens and keys: debug logging is for diagnosis only.
+func (e *engine) logCallStanza(evt any) {
+	if e.c.log.GetLevel() > zerolog.DebugLevel {
+		return
+	}
+	var kind string
+	var node *waBinary.Node
+	switch ev := evt.(type) {
+	case *events.CallOffer:
+		kind, node = "offer", ev.Data
+	case *events.CallPreAccept:
+		kind, node = "preaccept", ev.Data
+	case *events.CallAccept:
+		kind, node = "accept", ev.Data
+	case *events.CallRelayLatency:
+		kind, node = "relaylatency", ev.Data
+	case *events.CallTransport:
+		kind, node = "transport", ev.Data
+	case *events.CallTerminate:
+		kind, node = "terminate", ev.Data
+	case *events.UnknownCallEvent:
+		kind, node = "unknown", ev.Node
+	default:
+		return
+	}
+	if node == nil {
+		return
+	}
+	xml := node.String()
+	if len(xml) > 8000 {
+		xml = xml[:8000]
+	}
+	e.c.log.Debug().Str("kind", kind).Str("stanza", xml).Msg("call stanza")
+}
+
 // onRelay records relay data from a relaylatency/transport/ack stanza and starts media
 // once both the callKey and the relay endpoint are known.
 func (e *engine) onRelay(callID string, data *waBinary.Node) {
@@ -934,11 +977,11 @@ func (e *engine) onRelay(callID string, data *waBinary.Node) {
 	e.maybeStartMedia(callID)
 }
 
-// onRelayLatency answers the caller's relaylatency probes (the callee's half of the
-// relay election). It does not send the accept; Answer does.
+// onRelayLatency answers the peer's relaylatency probes (our half of the 1:1 relay
+// election), inbound and outbound. It does not send the accept; Answer does.
 func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
 	m := e.lookup(ev.CallID)
-	if m == nil || m.direction != CallDirectionIncoming {
+	if m == nil || m.group {
 		return
 	}
 	rl := findChild(ev.Data, "relaylatency")
@@ -969,22 +1012,71 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
 		}
 		ag := te.AttrGetter()
 		name := ag.String("relay_name")
-		if len(offered) > 0 && !offered[name] {
-			e.c.log.Debug().Str("call_id", ev.CallID).Str("relay_name", name).Msg("skipping latency response for relay outside the offer")
-			continue
-		}
 		probes = append(probes, rlProbe{
 			latency:   decodeLatency(ag.String("latency")),
 			relayName: name,
 			addr:      nodeBytes(te),
+			foreign:   len(offered) > 0 && !offered[name],
 		})
 	}
+	// The callee's half of the relay election. Echoing the caller's own numbers claims
+	// the caller's local relay is as close to us as to them, so the election lands on a
+	// relay that is often not in our offer at all (a caller in Kazakhstan probes its own
+	// Almaty relay at ~5 ms while we were offered Warsaw/Helsinki): the caller's media
+	// goes there and ours never meets it. Instead steer the election to one relay we
+	// were offered and will allocate on — the is_fna one if marked, else the offered
+	// relay the caller measured closest — by reporting it near and every other relay far.
+	//
+	// Outbound the same holds from the other side: the callee probes its own local relay
+	// (and ours) and, with no answer from us, runs on its local relay while we wait on
+	// the one we allocated — the call connects and no media ever comes back. So the
+	// caller answers too, steering to the relay its media already runs on.
+	e.mu.Lock()
+	target := ""
+	outbound := false
+	if m := e.calls[ev.CallID]; m != nil {
+		outbound = m.direction != CallDirectionIncoming
+		if m.electedRelay == "" && m.relay != nil && !outbound {
+			target = steerInboundRelay(m.relay, probes)
+			m.electedRelay = target
+		} else {
+			target = m.electedRelay
+		}
+	}
+	e.mu.Unlock()
+	if outbound && target == "" {
+		// Media has not started yet (no relay): nothing to steer to — stay silent as before.
+		return
+	}
+	if target == "" {
+		// Nothing to steer to: at least never endorse a relay outside the offer (we hold
+		// no tokens for it). With a target, foreign relays are answered as far instead —
+		// an explicit "avoid", which is what made outbound calls to Kazakhstan carry audio.
+		kept := probes[:0]
+		for _, p := range probes {
+			if p.foreign {
+				e.c.log.Debug().Str("call_id", ev.CallID).Str("relay_name", p.relayName).Msg("skipping latency response for relay outside the offer")
+				continue
+			}
+			kept = append(kept, p)
+		}
+		probes = kept
+	}
 	for _, p := range probes {
+		latency := p.latency
+		if target != "" {
+			latency = steeredLatency
+			if p.relayName != target {
+				latency = avoidedLatency
+			}
+		}
+		e.c.log.Debug().Str("call_id", ev.CallID).Str("relay_name", p.relayName).Uint32("caller_latency_ms", p.latency).
+			Uint32("reported_latency_ms", latency).Str("target", target).Msg("relaylatency probe answered")
 		resp := signaling.BuildRelayLatency(&signaling.RelayLatencyParams{
 			CallID:       ev.CallID,
 			To:           ev.From,
 			CallCreator:  ev.CallCreator,
-			LatencyMs:    p.latency,
+			LatencyMs:    latency,
 			RelayName:    p.relayName,
 			AddressBytes: p.addr,
 		})
@@ -994,6 +1086,37 @@ func (e *engine) onRelayLatency(ev *events.CallRelayLatency) {
 			return
 		}
 	}
+}
+
+// Latencies the callee reports to steer the 1:1 relay election (see onRelayLatency).
+const (
+	steeredLatency uint32 = 20
+	avoidedLatency uint32 = 1500
+)
+
+// steerInboundRelay picks the relay an inbound call should run on: the offer's is_fna
+// relay, else, among the relays we were offered (and hold tokens for), the one the
+// caller's probes measured closest. Empty when the probes name none of our relays.
+func steerInboundRelay(rd *relayData, probes []rlProbe) string {
+	offered := map[string]bool{}
+	for _, ep := range rd.endpoints {
+		if ep.isFNA {
+			return ep.relayName
+		}
+		if int(ep.tokenID) < len(rd.relayTokens) && len(rd.relayTokens[ep.tokenID]) > 0 {
+			offered[ep.relayName] = true
+		}
+	}
+	best, bestLatency := "", uint32(0)
+	for _, p := range probes {
+		if p.latency == 0 || !offered[p.relayName] {
+			continue
+		}
+		if best == "" || p.latency < bestLatency {
+			best, bestLatency = p.relayName, p.latency
+		}
+	}
+	return best
 }
 
 // onPreAccept records that the peer's device received and started preparing an outgoing call.
@@ -1231,6 +1354,8 @@ type rlProbe struct {
 	latency   uint32
 	relayName string
 	addr      []byte
+	// foreign: the relay is not in the offer (no tokens for us).
+	foreign bool
 }
 
 // applyVoipSettingsCodec finds the <voip_settings> blob under node (an inbound
@@ -1750,6 +1875,7 @@ type relayEndpoint struct {
 	tokenID     uint32
 	authTokenID uint32
 	isFNA       bool
+	c2rRTT      uint32
 	addresses   []relayAddress
 }
 
@@ -1758,6 +1884,8 @@ type relayData struct {
 	relayTokens   [][]byte // indexed <token id=…>
 	endpoints     []relayEndpoint
 	peerJID       types.JID
+	// electedRelay: the relay the election is steered to (engineCall.electedRelay).
+	electedRelay string
 }
 
 func nodeBytes(n *waBinary.Node) []byte {
@@ -1815,13 +1943,14 @@ func findChild(n *waBinary.Node, tag string) *waBinary.Node {
 	return nil
 }
 
-// decodeLatency reverses the relay-latency wire encoding (0x2000000 + rttMs).
+// decodeLatency reads a <te latency>: milliseconds in the low 24 bits under a tag byte
+// (0x02 from WA Web, 0x06 seen from iPhones — 0x0600007F is 127 ms, not 67 million).
 func decodeLatency(enc string) uint32 {
 	v, err := strconv.ParseUint(enc, 10, 32)
-	if err != nil || v < 0x0200_0000 {
+	if err != nil || v < 0x0100_0000 {
 		return 0
 	}
-	return uint32(v) - 0x0200_0000
+	return uint32(v) & 0x00FF_FFFF
 }
 
 func attrUint(n *waBinary.Node, key string) uint32 {
@@ -1905,6 +2034,7 @@ func parseRelayData(node *waBinary.Node) *relayData {
 			tokenID:     relayTokenID(child),
 			authTokenID: attrUint(child, "auth_token_id"),
 			isFNA:       child.AttrGetter().String("is_fna") == "1",
+			c2rRTT:      attrUint(child, "c2r_rtt"),
 			addresses: []relayAddress{{
 				ipv4: fmt.Sprintf("%d.%d.%d.%d", ab[0], ab[1], ab[2], ab[3]),
 				port: binary.BigEndian.Uint16(ab[4:6]),
@@ -1925,6 +2055,30 @@ func getMediaRelayEndpoint(rd *relayData, inbound bool) *relayEndpoint {
 			if e := &rd.endpoints[i]; e.isFNA {
 				return e
 			}
+		}
+		// No is_fna in the offer. The caller's uplink is on a relay that is not ours
+		// (auth_token_id=0): allocating on our own relay connects but never bridges the
+		// caller's media. Prefer the relay the caller's <relaylatency> probes ranked
+		// closest, else the foreign relay with the lowest c2r_rtt.
+		if rd.electedRelay != "" {
+			for i := range rd.endpoints {
+				if e := &rd.endpoints[i]; e.relayName == rd.electedRelay {
+					return e
+				}
+			}
+		}
+		var best *relayEndpoint
+		for i := range rd.endpoints {
+			e := &rd.endpoints[i]
+			if e.authTokenID != 0 || e.c2rRTT == 0 {
+				continue
+			}
+			if best == nil || e.c2rRTT < best.c2rRTT {
+				best = e
+			}
+		}
+		if best != nil {
+			return best
 		}
 	}
 	for i := range rd.endpoints {
