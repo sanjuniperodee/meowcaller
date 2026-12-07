@@ -5,7 +5,7 @@ go 1.25.0
 replace github.com/purpshell/meowcaller => ../
 
 require (
-	github.com/polymorfa/hypermeow v0.0.0-20260906031440-90f9e4ec2c88
+	go.mau.fi/whatsmeow v0.0.0-20260906031440-90f9e4ec2c88
 	github.com/purpshell/meowcaller v0.0.0
 	github.com/rs/zerolog v1.35.1
 	modernc.org/sqlite v1.53.0
