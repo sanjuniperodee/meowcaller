@@ -4,9 +4,9 @@ import (
 	"context"
 	"testing"
 
+	"github.com/purpshell/meowcaller/signaling"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/types"
-	"github.com/purpshell/meowcaller/signaling"
 )
 
 func testEngineWithGroupCall(media string) (*engine, *Call, *[]waBinary.Node) {

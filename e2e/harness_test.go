@@ -18,12 +18,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/purpshell/meowcaller"
+	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
-	"github.com/purpshell/meowcaller"
-	"github.com/rs/zerolog"
 	_ "modernc.org/sqlite"
 )
 

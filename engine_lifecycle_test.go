@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/purpshell/meowcaller/signaling"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
-	"github.com/purpshell/meowcaller/signaling"
 )
 
 type lifecycleAudioSource struct {

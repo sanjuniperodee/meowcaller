@@ -5,10 +5,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rs/zerolog"
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
-	"github.com/rs/zerolog"
 )
 
 func offerWrapper(queued string) *waBinary.Node {
